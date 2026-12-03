@@ -620,6 +620,385 @@ class TriggerTests(unittest.TestCase):
         self.assertEqual(events[0]['event'], 'idle_notebook_close_failed')
         self.assertIn('Unexpected peer connection', events[0]['detail'])
 
+    def test_gpu_fallback_parsing_and_settings_backward_compatibility(self):
+        import colab_monitor
+        from colab_support.drive_authorization import DEFAULT_GPU_FALLBACK, parse_gpu_fallback
+        from colab_trigger import parser as trigger_parser
+
+        self.assertEqual(parse_gpu_fallback(None), DEFAULT_GPU_FALLBACK)
+        self.assertEqual(parse_gpu_fallback(''), DEFAULT_GPU_FALLBACK)
+        self.assertEqual(parse_gpu_fallback('l4, t4, L4, g4'), ('L4', 'T4', 'G4'))
+        for invalid in ('A100', 'H100', 'L4,A100', 'CPU', 'TPU', ',,,', 123):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_gpu_fallback(invalid)
+
+        args = trigger_parser().parse_args(['--url', 'https://live.bilibili.com/1'])
+        self.assertEqual(args.gpu_fallback, 'L4,T4,G4')
+
+        browser_exe = self.root / 'chrome.exe'
+        browser_exe.write_text('', encoding='utf-8')
+        legacy_settings = {
+            'schema_version': 1,
+            'task_config': 'task.yml',
+            'drive_sync_root': str(self.root),
+            'notebook_url': 'https://colab.research.google.com/drive/abc123',
+            'browser': str(browser_exe),
+            'cdp_url': 'http://127.0.0.1:9222',
+        }
+        with patch.object(colab_monitor, 'task_room', return_value='https://live.bilibili.com/1'):
+            validated = colab_monitor.validate_settings(legacy_settings)
+            self.assertEqual(validated, legacy_settings)
+            cmd = colab_monitor.trigger_command(legacy_settings)
+            self.assertIn('--gpu-fallback', cmd)
+            self.assertEqual(cmd[cmd.index('--gpu-fallback') + 1], 'L4,T4,G4')
+
+            bad_settings = dict(legacy_settings, gpu_fallback='L4,A100')
+            with self.assertRaises(ValueError):
+                colab_monitor.validate_settings(bad_settings)
+
+    def test_backend_unavailable_switches_gpu_across_two_rounds_and_fails_cleanly(self):
+        from colab_support.drive_authorization import DriveAuthorization
+
+        class FakeLocator:
+            def __init__(self, items):
+                self._items = list(items)
+
+            def count(self):
+                return len(self._items)
+
+            def nth(self, idx):
+                return self._items[idx]
+
+            @property
+            def first(self):
+                return self._items[0]
+
+            def is_visible(self):
+                return bool(self._items) and self._items[0].is_visible()
+
+            def is_enabled(self):
+                return bool(self._items) and self._items[0].is_enabled()
+
+            def click(self, timeout=None):
+                self._items[0].click(timeout=timeout)
+
+            def all_text_contents(self):
+                return [item.inner_text() for item in self._items]
+
+        class FakeButton:
+            def __init__(self, label, on_click, *, visible=True, enabled=True):
+                self.label = label
+                self._on_click = on_click
+                self._visible = visible
+                self._enabled = enabled
+                self.clicks = 0
+
+            def is_visible(self):
+                return self._visible
+
+            def is_enabled(self):
+                return self._enabled
+
+            def click(self, timeout=None):
+                self.clicks += 1
+                self._on_click()
+
+        class FakeRadio:
+            def __init__(self, page, gpu, value, aria_label, *, enabled=True):
+                self._page = page
+                self.gpu = gpu
+                self._value = value
+                self._aria = aria_label
+                self._enabled = enabled
+
+            def is_visible(self):
+                return self._page.dialog_kind == 'runtime_type'
+
+            def is_enabled(self):
+                return self._enabled
+
+            def is_checked(self):
+                return self._page.pending_gpu == self.gpu
+
+            def get_attribute(self, name):
+                if name == 'value':
+                    return self._value
+                if name == 'aria-label':
+                    return self._aria
+                return None
+
+            def inner_text(self):
+                return self._aria
+
+            def click(self, timeout=None):
+                self._page.pending_gpu = self.gpu
+
+            def check(self, timeout=None):
+                self._page.pending_gpu = self.gpu
+
+        class FakeDialog:
+            def __init__(self, page):
+                self._page = page
+
+            def is_visible(self):
+                return self._page.dialog_kind is not None
+
+            def inner_text(self):
+                if self._page.dialog_kind == 'unavailable':
+                    return '无法分配后端\n无法使用带有 GPU 的后端。要使用不带加速器的运行时吗？\n取消\n连接'
+                if self._page.dialog_kind == 'runtime_type':
+                    return '更改运行时类型\n取消\n保存'
+                return ''
+
+            def get_by_text(self, pattern):
+                text = self.inner_text()
+                matched = bool(pattern.search(text)) if hasattr(pattern, 'search') else (str(pattern) in text)
+                return FakeLocator([self] if matched else [])
+
+            def get_by_role(self, role, name=None):
+                if role == 'radio' and self._page.dialog_kind == 'runtime_type':
+                    return FakeLocator(self._page.radios)
+                if role == 'button':
+                    if self._page.dialog_kind == 'unavailable':
+                        buttons = [self._page.unavailable_cancel, self._page.unavailable_connect]
+                    elif self._page.dialog_kind == 'runtime_type':
+                        buttons = [self._page.runtime_cancel, self._page.runtime_save]
+                    else:
+                        buttons = []
+                    if name is not None:
+                        buttons = [b for b in buttons if name.search(b.label)]
+                    return FakeLocator(buttons)
+                return FakeLocator([])
+
+        class FakeColabPage:
+            def __init__(self, url, initial_gpu='T4'):
+                self.url = url
+                self.current_gpu = initial_gpu
+                self.pending_gpu = initial_gpu
+                self.dialog_kind = 'unavailable'
+                self.menu_open = False
+                self.connected = False
+                self.run_history = []
+                self.unavailable_cancel = FakeButton('取消', self._close_dialog)
+                self.unavailable_connect = FakeButton('连接', self._connect_cpu)
+                self.runtime_cancel = FakeButton('取消', self._cancel_runtime)
+                self.runtime_save = FakeButton('保存', self._save_runtime)
+                self.menu_btn = FakeButton('代码执行程序', self._open_menu)
+                self.change_runtime_item = FakeButton('更改运行时类型', self._open_runtime_dialog)
+                self.run_all_btn = FakeButton('全部运行', self._run_all)
+                self.connected_btn = FakeButton('已连接', lambda: None)
+                self.radios = [
+                    FakeRadio(self, 'CPU', '', 'CPU'),
+                    FakeRadio(self, 'H100', 'GPU,H100', 'H100 GPU'),
+                    FakeRadio(self, 'G4', 'GPU,G4', 'G4 GPU'),
+                    FakeRadio(self, 'A100', 'GPU,A100', 'A100 GPU'),
+                    FakeRadio(self, 'L4', 'GPU,L4', 'L4 GPU'),
+                    FakeRadio(self, 'T4', 'GPU,T4', 'T4 GPU'),
+                ]
+                self.dialog = FakeDialog(self)
+
+            def _close_dialog(self):
+                self.dialog_kind = None
+
+            def _connect_cpu(self):
+                self.current_gpu = 'CPU'
+                self.dialog_kind = None
+
+            def _open_menu(self):
+                self.menu_open = True
+
+            def _open_runtime_dialog(self):
+                self.menu_open = False
+                self.pending_gpu = self.current_gpu
+                self.dialog_kind = 'runtime_type'
+
+            def _cancel_runtime(self):
+                self.pending_gpu = self.current_gpu
+                self.dialog_kind = None
+
+            def _save_runtime(self):
+                self.current_gpu = self.pending_gpu
+                self.dialog_kind = None
+
+            def _run_all(self):
+                self.run_history.append(self.current_gpu)
+                # 模拟每次都分配失败，再次弹出无货弹窗。
+                self.dialog_kind = 'unavailable'
+
+            def is_closed(self):
+                return False
+
+            def opener(self):
+                return None
+
+            def on(self, event, listener):
+                pass
+
+            def remove_listener(self, event, listener):
+                pass
+
+            def wait_for_timeout(self, ms):
+                pass
+
+            def locator(self, selector):
+                if 'md-dialog[open]' in selector:
+                    return FakeLocator([self.dialog] if self.dialog_kind is not None else [])
+                if selector == '#runtime-menu-button':
+                    return FakeLocator([self.menu_btn])
+                return FakeLocator([])
+
+            def get_by_role(self, role, name=None):
+                if role == 'dialog':
+                    return FakeLocator([])
+                if role in ('alert', 'status'):
+                    return FakeLocator([])
+                if role == 'menuitem':
+                    items = [self.change_runtime_item] if self.menu_open else []
+                    if name is not None:
+                        items = [i for i in items if name.search(i.label)]
+                    return FakeLocator(items)
+                if role == 'button':
+                    candidates = [self.run_all_btn, self.menu_btn]
+                    if self.connected:
+                        candidates.append(self.connected_btn)
+                    if name is not None:
+                        candidates = [b for b in candidates if name.search(b.label)]
+                    return FakeLocator(candidates)
+                return FakeLocator([])
+
+        now = [100.0]
+        url = 'https://colab.research.google.com/github/o/r/blob/b/notebooks/colab_record.ipynb'
+        page = FakeColabPage(url, initial_gpu='T4')
+        context = MagicMock(pages=[page])
+        browser = MagicMock(contexts=[context])
+        actor = DriveAuthorization(
+            url, gpu_fallback=('L4', 'T4', 'G4'),
+            max_gpu_rounds=2, round_cooldown_seconds=30.0,
+            monotonic=lambda: now[0],
+        )
+
+        # 第 1 轮：初始 T4 失败 -> 切 L4 -> 失败切 G4 -> 失败进入 30s 冷却
+        self.assertTrue(actor.scan(browser))
+        self.assertEqual(page.run_history, ['L4'])
+        self.assertTrue(actor.scan(browser))
+        self.assertEqual(page.run_history, ['L4', 'G4'])
+        self.assertTrue(actor.scan(browser))
+        self.assertIsNone(actor.error)
+        self.assertIsNone(page.dialog_kind)
+        self.assertEqual(page.unavailable_connect.clicks, 0)
+
+        # 冷却未满 30 秒时不重跑
+        now[0] += 15.0
+        self.assertFalse(actor.scan(browser))
+        self.assertEqual(page.run_history, ['L4', 'G4'])
+
+        # 冷却满 30 秒后开启第 2 轮：L4 -> T4 -> G4 -> 耗尽报 gpu_backend_unavailable
+        now[0] += 16.0
+        self.assertTrue(actor.scan(browser))
+        self.assertEqual(page.run_history, ['L4', 'G4', 'L4'])
+        self.assertTrue(actor.scan(browser))
+        self.assertEqual(page.run_history, ['L4', 'G4', 'L4', 'T4'])
+        self.assertTrue(actor.scan(browser))
+        self.assertEqual(page.run_history, ['L4', 'G4', 'L4', 'T4', 'G4'])
+        self.assertFalse(actor.scan(browser))
+        self.assertEqual(actor.error, 'gpu_backend_unavailable')
+        self.assertIn('2 轮', actor.last_error_detail)
+        self.assertIsNone(page.dialog_kind)
+        self.assertEqual(page.unavailable_connect.clicks, 0)
+        # 绝不误选 A100 / H100 / CPU
+        self.assertTrue(set(page.run_history).issubset({'L4', 'T4', 'G4'}))
+        # 终态后再次 scan 不再重跑或清除错误
+        self.assertFalse(actor.scan(browser))
+        self.assertEqual(actor.error, 'gpu_backend_unavailable')
+
+        # 若在冷却期间用户手动连上运行时，冷却到期时放弃切卡
+        page2 = FakeColabPage(url, initial_gpu='L4')
+        page2.connected = True
+        page2.dialog_kind = None
+        actor2 = DriveAuthorization(url, gpu_fallback=('L4',), max_gpu_rounds=2,
+                                    round_cooldown_seconds=30.0, monotonic=lambda: now[0])
+        actor2._pending_round_retry = True
+        actor2._next_gpu_retry_at = now[0]
+        self.assertFalse(actor2.scan(MagicMock(contexts=[MagicMock(pages=[page2])])))
+        self.assertEqual(page2.run_history, [])
+
+        # 若 may_act 为 False（例如已有 claim.json / ack.json），禁止取消弹窗或切卡
+        page3 = FakeColabPage(url, initial_gpu='T4')
+        actor3 = DriveAuthorization(url, may_act=lambda: False, gpu_fallback=('L4', 'T4', 'G4'))
+        self.assertFalse(actor3.scan(MagicMock(contexts=[MagicMock(pages=[page3])])))
+        self.assertEqual(page3.unavailable_cancel.clicks, 0)
+        self.assertEqual(page3.run_history, [])
+
+    def test_gpu_unavailable_error_is_preserved_not_restarted_and_recoverable_after_expiry(self):
+        import io
+        import logging
+        from contextlib import redirect_stdout
+        import colab_trigger
+
+        launcher = ColabLauncher('https://colab.test/notebook', self.root,
+                                 auto_run=True, cdp_url='http://127.0.0.1:9222')
+        launcher._auto_run_browser = Mock(return_value=True)
+        launcher.runtime_connection_state = Mock(return_value=False)
+        monitor = TriggerMonitor('https://live.bilibili.com/1', launcher,
+                                 self.root / 'gpu_state.json', live_confirmations=1,
+                                 offline_confirmations=2, now=lambda: self.clock)
+        self.assertTrue(monitor.observe(True).triggered)
+
+        fake_watcher = Mock()
+        fake_watcher.thread.is_alive.return_value = False
+        fake_watcher.error = 'gpu_backend_unavailable'
+        fake_watcher.last_error_detail = '已完成 2 轮重试，备选 GPU 均无法分配后端（已尝试：T4 -> L4 -> G4）'
+        fake_watcher.stop.return_value = True
+        launcher.authorization = fake_watcher
+
+        with patch('colab_support.trigger.DriveAuthorizationWatcher') as watcher_cls:
+            res = monitor.observe(True)
+            watcher_cls.assert_not_called()
+        self.assertEqual(res.state, 'needs_attention')
+        self.assertEqual(res.error, 'gpu_backend_unavailable')
+        self.assertIn('T4 -> L4 -> G4', launcher.last_browser_error or '')
+
+        # 下一轮轮询不会重启 watcher，超过 15 分钟也不被 claim_timeout 覆盖
+        self.clock += 60
+        with patch('colab_support.trigger.DriveAuthorizationWatcher') as watcher_cls:
+            res2 = monitor.observe(True)
+            watcher_cls.assert_not_called()
+        self.assertEqual(res2.error, 'gpu_backend_unavailable')
+
+        self.clock += 901
+        res_expired = monitor.observe(True)
+        self.assertEqual(res_expired.error, 'gpu_backend_unavailable')
+
+        level, msg = colab_trigger.format_trigger_message(
+            '舍茶建乡', res_expired, detail=launcher.last_browser_error,
+        )
+        self.assertEqual(level, logging.WARNING)
+        self.assertIn('备选 GPU 均无法分配后端', msg)
+        self.assertIn('T4 -> L4 -> G4', msg)
+
+        args = colab_trigger.parser().parse_args([
+            '--url', 'https://live.bilibili.com/1', '--json', '--once', '--auto-run',
+        ])
+        fake_monitor = Mock()
+        fake_monitor.return_value.state.ack_status = None
+        fake_monitor.return_value.resume_pending.return_value = None
+        fake_monitor.return_value.observe.return_value = res_expired
+        output = io.StringIO()
+        with redirect_stdout(output), \
+                patch.object(colab_trigger, 'TriggerMonitor', fake_monitor), \
+                patch.object(colab_trigger, 'probe_bilibili', return_value=True), \
+                patch.object(colab_trigger, 'resolve_target_info', return_value=('舍茶建乡', '1')), \
+                patch.object(colab_trigger, 'setup_logger', return_value=Mock()):
+            self.assertEqual(colab_trigger.monitor_loop(args, args.url, launcher), 1)
+        payload = json.loads(output.getvalue().splitlines()[0])
+        self.assertEqual(payload['error'], 'gpu_backend_unavailable')
+        self.assertIn('T4 -> L4 -> G4', payload['detail'])
+
+        # 过期且无认领后允许 --recover-expired 归档恢复
+        archive = monitor.recover_expired()
+        self.assertTrue(archive.is_file())
+        self.assertIsNone(monitor.state.run_id)
+
 
 if __name__ == '__main__':
     unittest.main()

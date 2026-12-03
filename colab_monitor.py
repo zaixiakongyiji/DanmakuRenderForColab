@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 from urllib.request import urlopen
 
+from colab_support.drive_authorization import DEFAULT_GPU_FALLBACK, format_gpu_fallback, parse_gpu_fallback
 from colab_support.locks import ProcessAlreadyRunningError, ProcessLock
 from colab_support.trigger import atomic_json, check_playwright_loopback, validate_cdp, validate_room_url
 
@@ -73,6 +74,10 @@ def validate_settings(value):
             raise ValueError('本地启动设置缺少字段：' + key)
     if not isinstance(value.get('google_account', ''), str):
         raise ValueError('Google 账号设置无效，请用 --setup 重新配置。')
+    if 'gpu_fallback' in value and value['gpu_fallback'] is not None:
+        if not isinstance(value['gpu_fallback'], (str, list)):
+            raise ValueError('备选 GPU 设置无效，请用 --setup 重新配置。')
+        parse_gpu_fallback(value['gpu_fallback'])
     task_room(value['task_config'])
     drive = Path(value['drive_sync_root'])
     if not drive.is_absolute() or not drive.is_dir():
@@ -126,6 +131,10 @@ def setup(old=None):
         'browser': prompt('Chrome/Edge 程序路径', old.get('browser', find_browser())),
         'cdp_url': prompt('专用浏览器 CDP 地址', old.get('cdp_url', 'http://127.0.0.1:9222')),
         'google_account': prompt('Google 账号邮箱（留空仅自动选择唯一账号）', old.get('google_account', '')),
+        'gpu_fallback': format_gpu_fallback(parse_gpu_fallback(prompt(
+            'GPU 无货备选顺序（带 NVENC，逗号分隔）',
+            old.get('gpu_fallback', format_gpu_fallback(DEFAULT_GPU_FALLBACK)),
+        ))),
     }
     validate_settings(value)
     atomic_json(SETTINGS, value)
@@ -183,12 +192,14 @@ def ensure_browser(value, prepare=False):
 
 
 def trigger_command(value, recover_expired=False):
+    gpu_fallback = format_gpu_fallback(parse_gpu_fallback(value.get('gpu_fallback')))
     command = [sys.executable, '-u', str(ROOT / 'colab_trigger.py'),
             '--url', task_room(value['task_config']),
             '--drive-sync-root', value['drive_sync_root'],
             '--notebook-url', value['notebook_url'], '--auto-run',
             '--cdp-url', value['cdp_url'], '--google-account', value.get('google_account', ''),
-            '--browser', value.get('browser', '')]
+            '--browser', value.get('browser', ''),
+            '--gpu-fallback', gpu_fallback]
     if recover_expired:
         command.append('--recover-expired')
     return command

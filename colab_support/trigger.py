@@ -18,8 +18,11 @@ from urllib.parse import urlparse
 from urllib.request import urlopen
 
 from .drive_authorization import (
-    DriveAuthorizationWatcher, RUN_ALL_BUTTON, _is_loopback_interception_error,
-    _scrub_sensitive_text, click_drive_dialog, format_browser_exception, normalize_notebook_url,
+    DEFAULT_GPU_FALLBACK, DriveAuthorizationWatcher, RUN_ALL_BUTTON,
+    TERMINAL_AUTHORIZATION_ERRORS, _is_loopback_interception_error,
+    _scrub_sensitive_text, click_drive_dialog, click_run_all,
+    format_browser_exception, has_open_dialog, normalize_notebook_url,
+    parse_gpu_fallback,
 )
 
 _log = logging.getLogger(__name__)
@@ -300,7 +303,8 @@ class ColabLauncher:
                  open_browser: bool = True,
                  browser: Callable[[str], bool] = webbrowser.open_new_tab,
                  auto_run: bool = False, cdp_url: Optional[str] = None, google_account: str = '',
-                 browser_executable: str = ''):
+                 browser_executable: str = '',
+                 gpu_fallback=DEFAULT_GPU_FALLBACK):
         self.notebook_url = notebook_url
         self.drive_sync_root = Path(drive_sync_root) if drive_sync_root else None
         self.open_browser = open_browser
@@ -309,6 +313,7 @@ class ColabLauncher:
         self.cdp_url = cdp_url
         self.google_account = google_account
         self.browser_executable = browser_executable.strip() if isinstance(browser_executable, str) else ''
+        self.gpu_fallback = parse_gpu_fallback(gpu_fallback)
         self.authorization = None
         self._pending_run = None
         self.last_browser_error: Optional[str] = None
@@ -530,10 +535,15 @@ class ColabLauncher:
         run_id, expires = self._pending_run
         if time.time() >= expires:
             return False
+        if (self.authorization is not None
+                and self.authorization.error in TERMINAL_AUTHORIZATION_ERRORS):
+            return False
         if self.authorization is None or not self.authorization.thread.is_alive():
-            ack_path = control_paths(self.drive_sync_root, run_id)[2]
-            self.authorization = DriveAuthorizationWatcher(self.notebook_url, self.cdp_url,
-                self.google_account, expires, ack_path, run_id)
+            _, claim_path, ack_path = control_paths(self.drive_sync_root, run_id)
+            self.authorization = DriveAuthorizationWatcher(
+                self.notebook_url, self.cdp_url, self.google_account, expires,
+                ack_path, run_id, claim_path=claim_path, gpu_fallback=self.gpu_fallback,
+            )
             self.authorization.start()
         return True
 
@@ -547,25 +557,7 @@ class ColabLauncher:
 
     @staticmethod
     def _click_run_all(page):
-        # 只对已确认空闲页面点击一次；授权、忙碌和无法辨别的状态交给用户。
-        # 不搜索整页正文，Notebook 源码自身可能含 running 等状态字样。
-        text = '\n'.join(page.get_by_role('alert').all_text_contents() +
-                         page.get_by_role('status').all_text_contents())
-        if re.search(r'需要授权|需要授權|授权访问|授權存取|正在执行|正在執行|运行中|執行中|连接中|連線中|重新连接|重新連線|重新連接|Sign in|Authorize|Reconnect|Connecting|Running', text, re.I):
-            return False
-        login = page.get_by_role('button', name=re.compile(r'^(登录|登入|Sign in)$', re.I))
-        if login.count() and login.first.is_visible():
-            return False
-        if page.get_by_role('dialog').count():
-            return False
-        stop = page.get_by_role('button', name=re.compile(r'停止执行|中断执行|停止執行|中斷執行|Interrupt execution|Stop execution', re.I))
-        if stop.count():
-            return False
-        button = page.get_by_role('button', name=RUN_ALL_BUTTON)
-        if button.count() != 1 or not button.is_enabled() or not button.is_visible():
-            return False
-        button.click(timeout=5000)
-        return True
+        return click_run_all(page)
 
     def runtime_connection_state(self, notebook_url=None, *, reopen_missing=False):
         """返回 True=明确连接、False=明确未连接、None=无法判断。"""
@@ -613,7 +605,7 @@ class ColabLauncher:
 
     @staticmethod
     def _connection_state(page):
-        if page.get_by_role('dialog').count():
+        if has_open_dialog(page, include_css=False, include_alertdialog=True):
             return None
         connected = page.get_by_role('button', name=CONNECTED_BUTTON)
         if connected.count() == 1 and connected.is_visible():
@@ -696,7 +688,9 @@ class TriggerMonitor:
                     return False
             return
         if (state.status not in {'opened', 'accepted', 'running', 'draining', 'needs_attention'}
-                or state.last_error in {'active_run_conflict', 'trigger_state_invalid', 'launch_state_unknown'}):
+                or state.last_error in {'active_run_conflict', 'trigger_state_invalid',
+                                        'launch_state_unknown', 'gpu_backend_unavailable',
+                                        'gpu_switch_failed'}):
             return
         stamp = datetime.fromtimestamp(self.now(), timezone.utc)
         self._read_ack(stamp)
@@ -806,20 +800,23 @@ class TriggerMonitor:
             if self.state.triggered_at and self.state.ack_status is None:
                 try:
                     age = (stamp - datetime.fromisoformat(self.state.triggered_at)).total_seconds()
+                    protected_errors = {
+                        'launch_state_unknown', 'active_run_conflict', 'ack_invalid',
+                        'trigger_state_invalid', 'gpu_backend_unavailable', 'gpu_switch_failed',
+                    }
                     if age >= TRIGGER_CLAIM_SECONDS:
                         self.launcher.close()
-                        if self.state.last_error not in {
-                                'launch_state_unknown', 'active_run_conflict', 'ack_invalid', 'trigger_state_invalid'}:
+                        if self.state.last_error not in protected_errors:
                             self.state.status, self.state.last_error = 'needs_attention', 'claim_timeout'
-                    elif self.state.status in {'opened', 'needs_attention'} and self.state.last_error not in {
-                            'launch_state_unknown', 'active_run_conflict', 'ack_invalid', 'trigger_state_invalid'}:
+                    elif self.state.status in {'opened', 'needs_attention'} and self.state.last_error not in protected_errors:
                         self.launcher._pending_run = (self.state.run_id,
                             datetime.fromisoformat(self.state.triggered_at).timestamp() + TRIGGER_CLAIM_SECONDS)
                         self.launcher.try_authorize_drive()
                         auth = self.launcher.authorization
                         if auth is not None and auth.error:
                             self.state.status, self.state.last_error = 'needs_attention', auth.error
-                            if auth.error == 'authorization_browser_unavailable' and isinstance(self.launcher, ColabLauncher):
+                            if auth.error in {'authorization_browser_unavailable',
+                                              'gpu_backend_unavailable', 'gpu_switch_failed'} and isinstance(self.launcher, ColabLauncher):
                                 detail = getattr(auth, 'last_error_detail', None)
                                 if isinstance(detail, str) and detail:
                                     self.launcher.last_browser_error = detail

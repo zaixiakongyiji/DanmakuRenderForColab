@@ -11,11 +11,19 @@ import sys
 from typing import Optional
 from urllib.parse import urlparse
 
+from colab_support.drive_authorization import DEFAULT_GPU_FALLBACK, format_gpu_fallback, parse_gpu_fallback
 from colab_support.trigger import (
     DEFAULT_ENDED_CLOSE_DELAY_SECONDS, DEFAULT_NOTEBOOK_URL,
     DEFAULT_TERMINAL_CLOSE_DELAY_SECONDS, ColabLauncher, TriggerMonitor,
     TriggerResult, check_playwright_loopback, probe_bilibili, validate_room_url,
 )
+
+DETAIL_ERRORS = {
+    "launch_state_unknown",
+    "authorization_browser_unavailable",
+    "gpu_backend_unavailable",
+    "gpu_switch_failed",
+}
 
 FRIENDLY_ERRORS = {
     "claim_timeout": "Colab 认领请求超时；核实旧任务未运行后停止监控，执行 start_colab_monitor.cmd --recover-expired 恢复",
@@ -24,6 +32,8 @@ FRIENDLY_ERRORS = {
     "runtime_release_pending": "等待 Colab 释放运行时",
     "runtime_release_unknown": "Colab 运行时释放状态未知",
     "launch_state_unknown": "Colab 启动状态未知；核实旧任务未运行并满 15 分钟过期后，执行 start_colab_monitor.cmd --recover-expired 恢复",
+    "gpu_backend_unavailable": "备选 GPU 均无法分配后端；核实旧任务未运行并满 15 分钟过期后，执行 start_colab_monitor.cmd --recover-expired 恢复",
+    "gpu_switch_failed": "自动切换 Colab GPU 运行时失败，请检查专用浏览器；核实旧任务未运行并满 15 分钟过期后，执行 start_colab_monitor.cmd --recover-expired 恢复",
     "pending_notebook_unavailable": "待认领请求的原 Notebook 页面恢复失败；请检查专用浏览器，未重复点击全部运行",
     "ack_invalid": "回执文件无效或损坏",
     "probe_unavailable": "网络探测不可用",
@@ -68,7 +78,7 @@ def resolve_target_info(room_url: str) -> tuple[str, str]:
 
 def _browser_error_detail(launcher, error: Optional[str]) -> Optional[str]:
     """仅对浏览器/授权相关异常读取启动器保留的脱敏诊断文本。"""
-    if error not in {"launch_state_unknown", "authorization_browser_unavailable"}:
+    if error not in DETAIL_ERRORS:
         return None
     detail = getattr(launcher, "last_browser_error", None)
     return detail if isinstance(detail, str) and detail else None
@@ -81,7 +91,7 @@ def format_trigger_message(target_name: str, result: TriggerResult,
     error_desc = FRIENDLY_ERRORS.get(result.error, result.error) if result.error else ""
     detail_suffix = (
         f"（详情: {detail}）"
-        if detail and result.error in {"launch_state_unknown", "authorization_browser_unavailable"}
+        if detail and result.error in DETAIL_ERRORS
         else ""
     )
     error_info = f"，原因: {error_desc}{detail_suffix}" if error_desc else ""
@@ -137,6 +147,8 @@ def parser():
     p.add_argument("--cdp-url", help="专用浏览器 loopback CDP 地址")
     p.add_argument("--google-account", default='', help="Drive 授权所用 Google 账号邮箱；留空仅自动选择唯一账号")
     p.add_argument("--browser", default='', help="专用 Chrome/Edge 浏览器可执行文件路径；CDP 未就绪时自动拉起")
+    p.add_argument("--gpu-fallback", default=format_gpu_fallback(DEFAULT_GPU_FALLBACK),
+                   help="GPU 后端无货时的备选 NVENC GPU 顺序（逗号分隔，默认 L4,T4,G4）")
     p.add_argument("--recover-expired", action="store_true", help="核实旧任务未运行后，归档未认领的过期请求状态并恢复监控")
     p.add_argument("--json", action="store_true", help="使用原始 JSON 格式输出状态日志（用于自动化脚本解析）")
     p.add_argument("--verbose", action="store_true", help="每次轮询均输出日志（即使状态未变化）")
@@ -148,11 +160,13 @@ def main():
     room_url = validate_room_url(args.url)
     if args.poll_seconds <= 0:
         raise ValueError("轮询间隔必须为正数")
+    gpu_fallback = parse_gpu_fallback(args.gpu_fallback)
     if args.auto_run and not args.no_browser:
         check_playwright_loopback()
     launcher = ColabLauncher(args.notebook_url, args.drive_sync_root, not args.no_browser,
                              auto_run=args.auto_run, cdp_url=args.cdp_url,
-                             google_account=args.google_account, browser_executable=args.browser)
+                             google_account=args.google_account, browser_executable=args.browser,
+                             gpu_fallback=gpu_fallback)
     from colab_support.locks import ProcessLock
     try:
         with ProcessLock(args.state_file.with_suffix('.lock')):
@@ -223,7 +237,8 @@ def monitor_loop(args, room_url, launcher):
                 if monitor.state.ack_status is not None:
                     return 1 if monitor.state.ack_status == 'failed' else 0
                 if result.error in {'claim_timeout', 'launch_state_unknown', 'active_run_conflict',
-                                    'ack_invalid', 'trigger_state_invalid'}:
+                                    'ack_invalid', 'trigger_state_invalid',
+                                    'gpu_backend_unavailable', 'gpu_switch_failed'}:
                     return 1
         time.sleep(args.poll_seconds)
 

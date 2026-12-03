@@ -156,7 +156,9 @@ python colab_trigger.py --url https://live.bilibili.com/<房间号> --drive-sync
 
 自动浏览器适配依赖本地 Playwright，Windows B站监控可直接安装 `colab_support/monitor_requirements.txt`。连接已有专用浏览器，不启动或控制日常浏览器。CDP 只接受 http 的 127.0.0.1、localhost、::1 和显式端口，不接受外部地址。完整 `requirements.txt` 还包含 Douyu/Douyin 等平台使用的 `quickjs`；Windows Python 3.13 可能没有对应 wheel，B站监控无需安装它。
 
-只对配置的 Notebook 至多点击一次“全部运行/全部執行/Run all”。若浏览器中存在遗留的同地址未连接 Notebook 标签页，触发时先关闭关联弹窗并重新导航加载最新页面；通过可见按钮、状态区和弹窗判断，运行中、连接中或启动状态无法辨别时交给人工。点击后专用监听线程保持 CDP 连接，每 2 秒检查一次 Drive 授权；直播仍每 60 秒轮询。监听全部 browser.contexts 的 page 事件及目标页面的 popup 事件，并扫描已有页面；只有目标 Notebook 及其 opener 链中的 HTTPS accounts.google.com 页面会自动处理，其他账号窗口不点击。支持简体、繁体和英文的 Drive 连接、继续及允许按钮。
+只对配置的 Notebook 至多点击一次“全部运行/全部執行/Run all”。若浏览器中存在遗留的同地址未连接 Notebook 标签页，触发时先关闭关联弹窗并重新导航加载最新页面；通过可见按钮、状态区和弹窗判断，运行中、连接中或启动状态无法辨别时交给人工。点击后专用监听线程保持 CDP 连接，每 2 秒检查一次 Drive 授权及 GPU 分配状态；直播仍每 60 秒轮询。监听全部 browser.contexts 的 page 事件及目标页面的 popup 事件，并扫描已有页面；只有目标 Notebook 及其 opener 链中的 HTTPS accounts.google.com 页面会自动处理，其他账号窗口不点击。支持简体、繁体和英文的 Drive 连接、继续及允许按钮。
+
+若点击全部运行后 Colab 弹出“无法分配后端 / 无法使用带有 GPU 的后端”提示（且请求尚未认领、页面未连接），监听线程会自动点击「取消」（绝不点击「连接」降级到 CPU），打开「代码执行程序 → 更改运行时类型」，按 `--gpu-fallback` 配置的 NVENC GPU 优先级（默认 `L4,T4,G4`，仓库版 `colab_record.ipynb` 默认 `gpuType` 为 `L4`；自动排除无 NVENC 硬件编码器的 A100/H100 及 CPU）切换至下一张可用卡并重新点击全部运行。备选队列默认最多重试 2 轮（轮间冷却 30 秒）；全部无货或切卡异常时自动关闭残留弹窗并进入 `needs_attention`（错误码 `gpu_backend_unavailable` / `gpu_switch_failed`），不再干等 15 分钟，过期后可按常规 `--recover-expired` 恢复。
 
 命令行可附加 `--google-account "自己的账号邮箱"`；账号列表有多个且未指定、账号不匹配或授权页无法确认配置身份时报告明确原因。密码、验证码、二次验证与未知授权页面保留人工处理。监听在有效同编号回执到达、15 分钟请求窗口结束或本地监控停止时关闭；不会因点击按钮就宣称录制成功，也不自动重启运行时或保活。页面 DOM 可变化，真实账号与浏览器适配仍须另行验收。
 
